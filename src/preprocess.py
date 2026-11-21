@@ -27,12 +27,17 @@ def load_and_resize(path: Path, crop_frac: float) -> Image.Image:
         image = center_crop(image, crop_frac)
         return image.resize(IMG_SIZE, RESAMPLE_METHOD)
 
-def process_manifest(manifest_path: Path, base_dir: Path, output_dir: Path, crop_frac: float) -> int:
+def load_csv(
+    manifest_path: Path,
+    base_dir: Path,
+    output_dir: Path,
+    crop_frac: float,
+) -> tuple[int, dict[str, int]]:
     manifest = pd.read_csv(manifest_path)
     required_columns = {"image_id", "filepath", "label"}
     missing = required_columns - set(manifest.columns)
     if missing:
-        raise ValueError(f"Manifest is missing required columns: {sorted(missing)}")
+        raise ValueError(f"CSV colomns: {sorted(missing)}")
 
     output_dir.mkdir(parents=True, exist_ok=True)
     for row in manifest.itertuples(index=False):
@@ -41,7 +46,8 @@ def process_manifest(manifest_path: Path, base_dir: Path, output_dir: Path, crop
         output_path.parent.mkdir(parents=True, exist_ok=True)
         image = load_and_resize(source_path, crop_frac)
         image.save(output_path, format="PNG")
-    return len(manifest)
+    class_counts = manifest["label"].value_counts().sort_index().to_dict()
+    return len(manifest), class_counts
 
 def verify_processed(manifest_path: Path, output_dir: Path) -> int:
     manifest = pd.read_csv(manifest_path)
@@ -57,19 +63,17 @@ def verify_processed(manifest_path: Path, output_dir: Path) -> int:
         missing_count = len(expected_paths - actual_paths)
         extra_count = len(actual_paths - expected_paths)
         raise AssertionError(
-            f"Processed files do not match the manifest: {missing_count} missing, {extra_count} extra."
+            f"File : {missing_count} missing, {extra_count} extra."
         )
     for relative in sorted(actual_paths):
         path = output_dir / relative
         with Image.open(path) as image:
             if image.size != IMG_SIZE or image.mode != "RGB":
-                raise AssertionError(f"Processed image has an invalid format ({image.size}, {image.mode}).")
+                raise AssertionError(f"Invalid image format ({image.size}, {image.mode}).")
     return len(actual_paths)
 
 def samples(train_dir: Path, output_path: Path) -> None:
     image_paths = sorted(train_dir.rglob("*.png"))
-    if not image_paths:
-        raise ValueError("No processed training images are available for the sample montage.")
     sample_count = min(12, len(image_paths))
     generator = np.random.default_rng(SEED)
     selected_indices = generator.choice(len(image_paths), size=sample_count, replace=False)
@@ -90,39 +94,54 @@ def samples(train_dir: Path, output_path: Path) -> None:
     figure.savefig(output_path, dpi=200)
     plt.close(figure)
 
-def main() -> None:
-    parser = argparse.ArgumentParser(description="Preprocess images from split manifests.")
+def parse_arguments() -> argparse.Namespace:
+    parser = argparse.ArgumentParser()
     parser.add_argument("--crop-frac", type=float, default=1.0)
     parser.add_argument("--base-dir", type=str, default=None)
-    args = parser.parse_args()
-    if not 0 < args.crop_frac <= 1:
-        raise ValueError("--crop-frac must be greater than 0 and at most 1.")
+    arguments = parser.parse_args()
+    return arguments
 
-    base_dir = Path(args.base_dir).resolve() if args.base_dir else Path(__file__).resolve().parents[1]
+def get_project_directories(base_dir: Path) -> tuple[Path, Path, Path]:
     split_root = base_dir / "data" / "splits"
     output_root = base_dir / "data" / "processed"
     report_root = base_dir / "reports"
+    return split_root, output_root, report_root
+
+def get_split_manifests(split_root: Path) -> dict[str, Path]:
     manifests = {split: split_root / f"{split}.csv" for split in SPLITS}
-    missing_manifests = [str(path) for path in manifests.values() if not path.exists()]
+    missing_manifests = [path for path in manifests.values() if not path.exists()]
     if missing_manifests:
-        raise FileNotFoundError(f"{len(missing_manifests)} split manifest(s) are missing.")
+        raise FileNotFoundError(f"{len(missing_manifests)} split CSV are missing.")
+    return manifests
 
-    if output_root.exists():
-        shutil.rmtree(output_root)
-    output_root.mkdir(parents=True, exist_ok=True)
-
+def process_splits(
+    manifests: dict[str, Path],
+    base_dir: Path,
+    output_root: Path,
+    crop_frac: float,
+) -> tuple[dict[str, int], dict[str, dict[str, int]]]:
     counts: dict[str, int] = {}
     class_counts: dict[str, dict[str, int]] = {}
     for split, manifest_path in manifests.items():
         split_output = output_root / split
-        counts[split] = process_manifest(manifest_path, base_dir, split_output, args.crop_frac)
+        counts[split], class_counts[split] = load_csv(
+            manifest_path, base_dir, split_output, crop_frac
+        )
         verify_processed(manifest_path, split_output)
-        class_counts[split] = pd.read_csv(manifest_path)["label"].value_counts().sort_index().to_dict()
+    return counts, class_counts
 
+def save_preprocess_summary(
+    output_root: Path,
+    report_root: Path,
+    base_dir: Path,
+    crop_frac: float,
+    counts: dict[str, int],
+    class_counts: dict[str, dict[str, int]],
+) -> None:
     montage_path = report_root / "figures" / "preprocess_samples.png"
     samples(output_root / "train", montage_path)
     summary = {
-        "crop_frac": args.crop_frac,
+        "crop_frac": crop_frac,
         "size": list(IMG_SIZE),
         "resample": "LANCZOS",
         "counts": counts,
@@ -132,9 +151,32 @@ def main() -> None:
     summary_path = output_root / "preprocess_summary.json"
     summary_path.write_text(json.dumps(summary, indent=2), encoding="utf-8")
 
+def print_preprocess_summary(counts: dict[str, int]) -> None:
     for split in SPLITS:
         print(f"{split}: {counts[split]}")
     print(f"total: {sum(counts.values())}")
+
+def main() -> None:
+    args = parse_arguments()
+    base_dir = (
+        Path(args.base_dir).resolve()
+        if args.base_dir
+        else Path(__file__).resolve().parents[1]
+    )
+    split_root, output_root, report_root = get_project_directories(base_dir)
+    manifests = get_split_manifests(split_root)
+
+    if output_root.exists():
+        shutil.rmtree(output_root)
+    output_root.mkdir(parents=True, exist_ok=True)
+
+    counts, class_counts = process_splits(
+        manifests, base_dir, output_root, args.crop_frac
+    )
+    save_preprocess_summary(
+        output_root, report_root, base_dir, args.crop_frac, counts, class_counts
+    )
+    print_preprocess_summary(counts)
 
 if __name__ == "__main__":
     main()
