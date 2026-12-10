@@ -427,11 +427,14 @@ def main() -> None:
     if data.empty:
         raise ValueError("Image filepath invalid.")
 
+    ### DATASET SETELAH DICEK MANUAL ###
     data = export_image_hash(data)
     data, dedup_report, dedup_summary = deduplicate(data)
     save_deduplication_report(dedup_report)
     print_table("Dedup summary", pd.DataFrame([dedup_summary]))
-
+    # dedup_summary = {"ambiguous_removed": 0}
+    # save_deduplication_report(pd.DataFrame(columns=REPORT_COLUMNS))
+    
     data = image_uid(data)
     split_frames = create_split_frames(data)
     save_split_files(split_frames)
