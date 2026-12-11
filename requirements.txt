@@ -9,3 +9,5 @@ tqdm
 ipykernel
 jupyter
 optuna
+openpyxl
+scipy
